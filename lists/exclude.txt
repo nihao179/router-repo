@@ -1,0 +1,11 @@
+# IPs, CIDRs, ranges, and ASNs that MUST bypass Xray even if matched by ips.txt.
+#
+# Uses the exact same syntax as ips.txt:
+#   - Single IPv4 or IPv6
+#   - IPv4 or IPv6 CIDR
+#   - IPv4 or IPv6 range (start-end)
+#   - ASN (expanded via RIPEstat in GitHub Actions)
+#   - Optional drop-in files: lists/exclude.d/*.txt are automatically merged.
+
+149.154.160.0/24
+2001:67c:4e8:f002::/64

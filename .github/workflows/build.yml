@@ -1,0 +1,123 @@
+name: Build router release
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"      # every Monday 03:17 UTC (ASN refresh)
+  workflow_dispatch:           # manual "Run workflow" button
+  push:
+    branches: [main]
+    paths:
+      - build.py
+      - "lists/**"
+      - "scripts/**"
+      - "keys/**"
+      - .github/workflows/build.yml
+
+permissions:
+  contents: write              # lets the job push the release branch
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Cache RIPEstat ASN lookups
+        uses: actions/cache@v5
+        with:
+          path: .asn-cache
+          key: asn-cache-${{ github.run_id }}
+          restore-keys: |
+            asn-cache-
+
+      - name: Build release artifacts
+        run: python3 -I build.py --url-base "https://raw.githubusercontent.com/${{ github.repository }}/release" --asn-cache .asn-cache
+
+      - name: Sign sha256sums.txt (optional)
+        env:
+          ROUTER_SIGN_KEY: ${{ secrets.ROUTER_SIGN_KEY }}
+        run: |
+          if [ -z "$ROUTER_SIGN_KEY" ]; then
+            if [ -f keys/usign.pub ]; then
+              echo "ERROR: keys/usign.pub is present but ROUTER_SIGN_KEY secret is not set; refusing to publish unsigned release." >&2
+              exit 1
+            fi
+            echo "ROUTER_SIGN_KEY secret not set; skipping signature (SHA-256 checksums only)."
+            exit 0
+          fi
+          if [ ! -f keys/usign.pub ]; then
+            echo "ERROR: ROUTER_SIGN_KEY secret is set but keys/usign.pub is missing; commit keys/usign.pub first." >&2
+            exit 1
+          fi
+          umask 077
+          sudo apt-get update -qq && sudo apt-get install -y -qq signify-openbsd
+          keydir=$(mktemp -d)
+          key="$keydir/router.sec"
+          trap 'shred -u "$key" 2>/dev/null || rm -f "$key"; rm -rf "$keydir"' EXIT
+          chmod 700 "$keydir"
+          printf '%s\n' "$ROUTER_SIGN_KEY" | tr -d '\r' | sed '/^[[:space:]]*$/d' >"$key"
+          chmod 600 "$key"
+          signify-openbsd -S -s "$key" -m release/sha256sums.txt -x release/sha256sums.txt.sig
+          echo "Signed release/sha256sums.txt -> sha256sums.txt.sig"
+          if [ -f keys/usign.pub ]; then
+            if [ ! -s release/usign.pub ]; then
+              echo "ERROR: keys/usign.pub is present but release/usign.pub was not generated" >&2
+              exit 1
+            fi
+            verified=0
+            idx=0
+            hdr=""
+            while IFS= read -r line || [ -n "$line" ]; do
+              [ -n "$line" ] || continue
+              if [ -z "$hdr" ]; then
+                hdr=$line
+              else
+                idx=$((idx + 1))
+                printf '%s\n%s\n' "$hdr" "$line" >"$keydir/try.pub"
+                hdr=""
+                if signify-openbsd -V -q -p "$keydir/try.pub" -m release/sha256sums.txt -x release/sha256sums.txt.sig 2>/dev/null; then
+                  echo "Verified signature against key #$idx in release/usign.pub"
+                  verified=1
+                  break
+                fi
+              fi
+            done <release/usign.pub
+            if [ "$verified" != 1 ]; then
+              echo "ERROR: signature did not verify against any key in release/usign.pub" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Publish to the release branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          git init -q -b release        # fresh single commit so the repo stays small
+          git add -A
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Build $(date -u +%F)"
+          basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+          git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic $basic"
+          git push -q -f "https://github.com/${{ github.repository }}.git" release
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+          {
+            echo "### Published to the release branch"
+            echo '```'
+            cat contents.txt
+            echo '```'
+            echo
+            echo '#### SHA-256 checksums (`sha256sums.txt`)'
+            echo '```'
+            cat sha256sums.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

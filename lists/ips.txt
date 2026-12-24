@@ -1,0 +1,33 @@
+# IP addresses, CIDRs, ranges, and ASNs to route through Xray via nftables.
+#
+# Supported formats (one entry per line, # comments and blank lines ignored):
+#   - Single IPv4 or IPv6
+#   - IPv4 or IPv6 CIDR (e.g. a.b.c.d/24)
+#   - IPv4 or IPv6 range (start-end)
+#   - ASN (expanded via RIPEstat in GitHub Actions, e.g. AS12345)
+#   - Optional drop-in files: lists/ips.d/*.txt are automatically merged.
+#
+# Safety notes:
+#   - Private, loopback, link-local, multicast, and FakeDNS ranges are
+#     automatically stripped.
+#   - Do NOT list your bootstrap DNS servers or your own proxy server IPs here.
+
+# Single IPv4 / IPv6
+93.184.215.14
+104.18.26.120
+2606:2800:21f:cb07:6820:80da:af6b:8b2c
+
+# IPv4 / IPv6 CIDRs
+149.154.160.0/20
+2001:67c:4e8::/48
+
+# IPv4 / IPv6 ranges (start-end)
+91.108.4.0-91.108.7.255
+2001:b28:f23c::-2001:b28:f23f:ffff:ffff:ffff:ffff:ffff
+
+# ASN (Telegram Messenger Inc — small dual-stack example)
+AS62041
+AS62014
+AS59930
+AS44907
+AS211157
