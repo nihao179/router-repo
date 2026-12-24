@@ -99,8 +99,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          obj_fmt=$(git rev-parse --show-object-format)
           cd release
-          git init -q -b release        # fresh single commit so the repo stays small
+          git init -q --object-format="$obj_fmt" -b release  # match repo hash algorithm (sha1 or sha256)
           git add -A
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
