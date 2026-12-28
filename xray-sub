@@ -1,0 +1,856 @@
+#!/bin/sh
+# xray-sub — Remnawave subscription, router lists & nftables manager (OpenWrt).
+#
+#   xray-sub update                download, test, save; restart xray if active config changed
+#   xray-sub list                  show servers (* = active)
+#   xray-sub use <N|name>          switch active server (number or unique name substring)
+#   xray-sub lists update          fetch domains/IP/exclude lists, verify sha256, apply
+#   xray-sub lists apply           rebuild table inet xray from cached lists (offline-safe)
+#   xray-sub lists show            show cached list counts and live nftables set status
+#   xray-sub lists test <ip|dom>   check how an IP or domain is routed
+#   xray-sub self-update           SHA-256 verified script update from SCRIPT_BASE_URL
+#   xray-sub sync                  run self-update (if AUTO_UPDATE=1), lists update, update
+#
+# Needs: curl jq xray-core nft. Settings go in $DIR/env (chmod 600).
+
+set -eu
+umask 077
+
+DIR=${XRAY_SUB_DIR:-/etc/xray-sub}
+# shellcheck source=/dev/null
+[ -f "$DIR/env" ] && . "$DIR/env"
+
+SUB_URL=${SUB_URL:-}
+UA=${UA:-xray-router}                  # must match the panel's Response Rule
+PROXY=${PROXY:-192.168.1.1:3080}       # SOCKS5 retry target ("" = off)
+MARK=${MARK:-2}                        # sockopt.mark for Xray outbounds (0 = leave as is)
+NEED_INBOUND=${NEED_INBOUND:-all-in}   # required inbound tag in router template
+TEST=${TEST:-1}                        # run xray -test on each server before saving
+CONFIG=${CONFIG:-/etc/xray/config.json}
+ASSETS=${ASSETS:-/usr/share/xray}
+XRAY=${XRAY:-/usr/bin/xray}
+SERVICE=${SERVICE:-/etc/init.d/xray-router}
+
+LISTS_BASE_URL=${LISTS_BASE_URL:-}
+SCRIPT_BASE_URL=${SCRIPT_BASE_URL:-$LISTS_BASE_URL}
+AUTO_UPDATE=${AUTO_UPDATE:-0}
+ALLOW_INSECURE_HTTP=${ALLOW_INSECURE_HTTP:-0}
+USIGN_PUBKEY=${USIGN_PUBKEY:-}
+[ -z "$USIGN_PUBKEY" ] && [ -s "$DIR/usign.pub" ] && USIGN_PUBKEY="$DIR/usign.pub"
+LAN_IF=${LAN_IF:-br-lan}
+TPROXY_PORT=${TPROXY_PORT:-1083}
+TPROXY_MARK=${TPROXY_MARK:-1}
+DNSMASQ_CONF=${DNSMASQ_CONF:-/etc/dnsmasq.d/xray-domains.conf}
+SELF_PATH=${SELF_PATH:-/usr/bin/xray-sub}
+
+TMP=
+HAVE_LOCK=0
+LOCK=${XRAY_SUB_LOCK:-/var/lock/xray-sub.lock}
+RESTART_FLAG=${XRAY_SUB_RESTART_FLAG:-/var/run/xray-sub.restart_needed}   # RAM (tmpfs): no flash writes
+
+log() { echo "xray-sub: $*" >&2; logger -t xray-sub -- "$*" 2>/dev/null || true; }
+die() { log "error: $*"; exit 1; }
+
+cleanup() {
+	[ "$HAVE_LOCK" = 1 ] && rm -rf "$LOCK"
+	[ -z "$TMP" ] || rm -rf "$TMP"
+}
+
+lock() {
+	mkdir -p "${LOCK%/*}"
+	if ! mkdir "$LOCK" 2>/dev/null; then
+		pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+		if [ -z "$pid" ]; then
+			sleep 1
+			pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+		fi
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+			cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+			case "$cmd" in
+			*xray-sub*) die "already running (pid $pid)" ;;
+			esac
+		fi
+		rm -rf "$LOCK"
+		mkdir "$LOCK" || die "can't take lock $LOCK"
+	fi
+	HAVE_LOCK=1
+	printf '%s\n' "$$" >"$LOCK/pid"
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM HUP PIPE
+}
+
+mktemp_dir() {
+	[ -n "$TMP" ] && return 0
+	TMP=$(mktemp -d /tmp/xray-sub.XXXXXX)
+	trap cleanup EXIT
+	trap 'exit 1' INT TERM HUP PIPE
+}
+
+# create DIR only if missing, so no-op runs never dirty flash inode metadata
+ensure_dir() {
+	[ -d "$1" ] && return 0
+	mkdir -p "$1"
+	chmod "$2" "$1"
+}
+
+# file_matches_sum FILE SUMS_FILE NAME — local file already has the (verified) published SHA-256
+file_matches_sum() {
+	_fms_path=$1 _fms_sums=$2 _fms_name=$3
+	[ -f "$_fms_path" ] || return 1
+	_fms_want=$(awk -v f="$_fms_name" '$2 == f { print $1; exit }' "$_fms_sums")
+	[ -n "$_fms_want" ] || return 1
+	_fms_got=$(sha256sum "$_fms_path" | awk '{ print $1 }')
+	[ "$_fms_got" = "$_fms_want" ]
+}
+
+atomic_write() {
+	src=$1 dst=$2 mode=${3:-0600}
+	case "$dst" in
+	*/*) [ -d "${dst%/*}" ] || mkdir -p "${dst%/*}" ;;
+	esac
+	cp "$src" "$dst.new"
+	chmod "$mode" "$dst.new"
+	mv "$dst.new" "$dst"
+}
+
+check_url_scheme() {
+	url=$1
+	case "$url" in
+	https://*) return 0 ;;
+	http://*)
+		[ "$ALLOW_INSECURE_HTTP" = 1 ] && return 0
+		die "refusing insecure http:// URL ($url); use https:// or set ALLOW_INSECURE_HTTP=1"
+		;;
+	*) die "unsupported URL scheme: $url" ;;
+	esac
+}
+
+# curl_get OUT URL [SOCKS_PROXY]
+curl_get() {
+	_cg_out=$1 _cg_url=$2 _cg_via=${3:-}
+	check_url_scheme "$_cg_url"
+	if [ "$ALLOW_INSECURE_HTTP" = 1 ]; then
+		_cg_proto='=https,http'
+	else
+		_cg_proto='=https'
+	fi
+	curl -fsSL --proto "$_cg_proto" --proto-redir "$_cg_proto" --tlsv1.2 --connect-timeout 10 --max-time 60 ${_cg_via:+--socks5-hostname "$_cg_via"} -o "$_cg_out" "$_cg_url"
+}
+
+# fetch_sub OUT — direct first, then through $PROXY; rejects non-Xray JSON (e.g. ISP HTTP-200 HTML/JSON block page)
+fetch_sub() {
+	_fs_out=$1
+	check_url_scheme "$SUB_URL"
+	model=$(cat /tmp/sysinfo/model 2>/dev/null | tr -d '\r\n' || echo router)
+	[ -n "$model" ] || model=router
+	hwid=$(cat "$DIR/hwid")
+	proto_flag='=https'
+	[ "$ALLOW_INSECURE_HTTP" = 1 ] && proto_flag='=https,http'
+	for _fs_via in "" ${PROXY:+"$PROXY"}; do
+		[ -z "$_fs_via" ] || log "retrying subscription through SOCKS $_fs_via"
+		if curl -fsSL --proto "$proto_flag" --proto-redir "$proto_flag" --tlsv1.2 --connect-timeout 10 --max-time 60 ${_fs_via:+--socks5-hostname "$_fs_via"} \
+			-A "$UA" -H "x-hwid: $hwid" -H "x-device-os: OpenWrt" \
+			-H "x-device-model: $model" -o "$_fs_out" "$SUB_URL" 2>/dev/null; then
+			cnt=$(jq '
+				if type == "array" then
+					[ .[] | select(type == "object" and (.inbounds | type == "array") and (.outbounds | type == "array")) ] | length
+				elif type == "object" and (.inbounds | type == "array") and (.outbounds | type == "array") then
+					1
+				else 0 end
+			' "$_fs_out" 2>/dev/null || echo 0)
+			[ "${cnt:-0}" -gt 0 ] && return 0
+			log "response was not valid Xray JSON (ISP block page or API error?)"
+		fi
+	done
+	return 1
+}
+
+validate_usign_pubkey() {
+	awk '
+		/^[[:space:]]*$/ { next }
+		state == 0 {
+			if ($0 !~ /^untrusted comment: [A-Za-z0-9 ._:\/+-]+$/) exit 1
+			state = 1
+			next
+		}
+		state == 1 {
+			if ($0 !~ /^RW[A-Za-z0-9+\/]{50,60}={0,2}$/) exit 1
+			if (seen[$0]++) exit 1
+			keys++
+			state = 0
+			next
+		}
+		END { if (state != 0 || keys < 1 || keys > 4) exit 1 }
+	' "$1"
+}
+
+# verify_usign_sig PUBKEY_FILE MSG_FILE SIG_FILE — accepts 1..4 concatenated usign/signify pubkeys
+verify_usign_sig() {
+	_vu_pub=$1 _vu_msg=$2 _vu_sig=$3
+	_vu_hdr="" _vu_tried=0
+	while IFS= read -r _vu_line || [ -n "$_vu_line" ]; do
+		[ -n "$_vu_line" ] || continue
+		if [ -z "$_vu_hdr" ]; then
+			_vu_hdr=$_vu_line
+		else
+			printf '%s\n%s\n' "$_vu_hdr" "$_vu_line" >"$TMP/try.pub"
+			_vu_hdr=""
+			_vu_tried=$((_vu_tried + 1))
+			if usign -V -q -p "$TMP/try.pub" -m "$_vu_msg" -x "$_vu_sig" 2>/dev/null; then
+				rm -f "$TMP/try.pub"
+				return 0
+			fi
+		fi
+	done <"$_vu_pub"
+	rm -f "$TMP/try.pub"
+	[ "$_vu_tried" -gt 0 ] || log "no usable keys found in $_vu_pub"
+	return 1
+}
+
+# sync_pubkey_unlocked BASE_URL SUMS_FILE SIG_FILE — update $USIGN_PUBKEY if published usign.pub changed
+sync_pubkey_unlocked() {
+	_sp_base=$1 _sp_sums=$2 _sp_sig=$3
+	[ -n "$USIGN_PUBKEY" ] || return 0
+	awk '$2 == "usign.pub" { found = 1; exit } END { exit !found }' "$_sp_sums" || return 0
+	file_matches_sum "$USIGN_PUBKEY" "$_sp_sums" usign.pub && return 0
+	fetch_verified "$_sp_base" "usign.pub" "$_sp_sums" "$TMP/usign.pub.new" || {
+		log "failed to fetch/verify usign.pub"
+		return 1
+	}
+	validate_usign_pubkey "$TMP/usign.pub.new" || {
+		log "downloaded usign.pub failed format validation"
+		return 1
+	}
+	verify_usign_sig "$TMP/usign.pub.new" "$_sp_sums" "$_sp_sig" || {
+		log "downloaded usign.pub does not verify current sha256sums.txt.sig (refusing to overwrite)"
+		return 1
+	}
+	if cmp -s "$TMP/usign.pub.new" "$USIGN_PUBKEY" 2>/dev/null; then
+		return 0
+	fi
+	atomic_write "$TMP/usign.pub.new" "$USIGN_PUBKEY" 0644
+	log "updated $USIGN_PUBKEY"
+}
+
+# fetch_sums BASE_URL OUT — direct first, then through $PROXY; validates format and optional usign signature
+fetch_sums() {
+	_sum_base=${1%/} _sum_out=$2
+	mktemp_dir
+	check_url_scheme "$_sum_base/sha256sums.txt"
+	if [ -n "$USIGN_PUBKEY" ]; then
+		[ -s "$USIGN_PUBKEY" ] || die "USIGN_PUBKEY not found or empty: $USIGN_PUBKEY"
+		command -v usign >/dev/null 2>&1 || die "usign not found but USIGN_PUBKEY is set"
+	fi
+	for _sum_via in "" ${PROXY:+"$PROXY"}; do
+		[ -z "$_sum_via" ] || log "retrying sha256sums.txt through SOCKS $_sum_via"
+		if curl_get "$_sum_out" "$_sum_base/sha256sums.txt" "$_sum_via" 2>/dev/null; then
+			if ! [ -s "$_sum_out" ] || ! awk '
+				/^[[:space:]]*$/ { next }
+				!/^[0-9a-f]{64}  [A-Za-z0-9._-]+$/ { exit 1 }
+			' "$_sum_out"; then
+				log "sha256sums.txt failed format check (ISP block page?)"
+				continue
+			fi
+			if [ -n "$USIGN_PUBKEY" ]; then
+				if ! curl_get "$_sum_out.sig" "$_sum_base/sha256sums.txt.sig" "$_sum_via" 2>/dev/null; then
+					log "failed to fetch sha256sums.txt.sig"
+					continue
+				fi
+				if ! verify_usign_sig "$USIGN_PUBKEY" "$_sum_out" "$_sum_out.sig"; then
+					log "usign signature verification FAILED for sha256sums.txt"
+					continue
+				fi
+			fi
+			return 0
+		fi
+	done
+	return 1
+}
+
+# fetch_verified BASE_URL FILE SUMS_FILE OUT — direct first, then $PROXY; verifies SHA-256
+fetch_verified() {
+	_fv_base=${1%/} _fv_fname=$2 _fv_sums=$3 _fv_out=$4
+	want=$(awk -v f="$_fv_fname" '$2 == f { print $1; exit }' "$_fv_sums")
+	[ -n "$want" ] || { log "no checksum for $_fv_fname in sha256sums.txt"; return 1; }
+	for _fv_via in "" ${PROXY:+"$PROXY"}; do
+		[ -z "$_fv_via" ] || log "retrying $_fv_fname through SOCKS $_fv_via"
+		if curl_get "$_fv_out" "$_fv_base/$_fv_fname" "$_fv_via" 2>/dev/null; then
+			got=$(sha256sum "$_fv_out" | awk '{ print $1 }')
+			[ "$got" = "$want" ] && return 0
+			log "checksum mismatch for $_fv_fname (got $got, want $want)"
+		fi
+	done
+	return 1
+}
+
+# number of the server to run: the chosen name if it's still there, else the first
+pick() {
+	P=$(cat "$DIR/selected" 2>/dev/null || true) awk -F'\t' '
+		$2 == ENVIRON["P"] { print $1; found = 1; exit }
+		NR == 1 { first = $1 }
+		END { if (!found) print first }' "$DIR/servers.tsv"
+}
+
+# point $CONFIG at the picked server; restart xray if changed or previous restart failed
+activate() {
+	changed=$1
+	n=$(pick)
+	target=$DIR/servers/$n.json
+	if [ "$(readlink "$CONFIG" 2>/dev/null || true)" != "$target" ]; then
+		mkdir -p "${CONFIG%/*}"
+		ln -sf "$target" "$CONFIG.new"
+		mv -f "$CONFIG.new" "$CONFIG"
+		changed=1
+	fi
+	name=$(awk -F'\t' -v n="$n" '$1 == n { print $2 }' "$DIR/servers.tsv")
+	if [ "$changed" = 1 ] || [ -f "$RESTART_FLAG" ]; then
+		mkdir -p "${RESTART_FLAG%/*}"
+		: >"$RESTART_FLAG"
+		log "active: $n $name — restarting xray"
+		"$SERVICE" restart || die "xray restart failed (will retry on next run)"
+		rm -f "$RESTART_FLAG"
+	else
+		log "active: $n $name (unchanged)"
+	fi
+}
+
+is_ipv4() {
+	awk -v ip="$1" '
+		BEGIN {
+			if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+			split(ip, o, ".")
+			for (i = 1; i <= 4; i++) {
+				if (o[i] + 0 < 0 || o[i] + 0 > 255) exit 1
+			}
+		}
+	'
+}
+
+extract_url_host() {
+	_euh_u=$1
+	[ -n "$_euh_u" ] || return 0
+	_euh_rest=${_euh_u#*://}
+	_euh_auth=${_euh_rest%%/*}
+	_euh_auth=${_euh_auth%%\?*}
+	_euh_auth=${_euh_auth%%\#*}
+	_euh_host=${_euh_auth##*@}
+	case "$_euh_host" in
+	\[*\]:*|\[*\]) _euh_host=${_euh_host#\[}; _euh_host=${_euh_host%%\]*} ;;
+	*:*) _euh_host=${_euh_host%%:*} ;;
+	esac
+	printf '%s\n' "$_euh_host"
+}
+
+warn_fakedns_conflicts() {
+	[ -s "$DNSMASQ_CONF" ] || return 0
+	_wfc_hosts=$(
+		extract_url_host "$SUB_URL"
+		for _wfc_f in "$DIR"/servers/*.json; do
+			[ -f "$_wfc_f" ] || continue
+			jq -r '.outbounds[]? | (.settings.vnext[]?.address, .settings.servers[]?.address, .settings.address, .streamSettings.xhttpSettings.downloadSettings.address) | select(type == "string")' "$_wfc_f" 2>/dev/null || true
+		done
+	)
+	_wfc_seen=""
+	for _wfc_h in $_wfc_hosts; do
+		_wfc_h=$(printf '%s' "${_wfc_h%.}" | tr 'A-Z' 'a-z')
+		case "$_wfc_h" in
+		""|localhost|*:*) continue ;;
+		esac
+		is_ipv4 "$_wfc_h" && continue
+		case " $_wfc_seen " in
+		*" $_wfc_h "*) continue ;;
+		esac
+		_wfc_seen="$_wfc_seen $_wfc_h"
+		_wfc_d=$_wfc_h
+		while [ -n "$_wfc_d" ]; do
+			_wfc_line=$(awk -v p="server=/$_wfc_d/" 'index($0, p) == 1 { print; exit }' "$DNSMASQ_CONF")
+			if [ -n "$_wfc_line" ]; then
+				if grep -Fqx "rebind-domain-ok=/$_wfc_d/" "$DNSMASQ_CONF"; then
+					log "WARNING: '$_wfc_h' matches FakeDNS domain '$_wfc_d' in $DNSMASQ_CONF — router DNS will return FakeDNS IPs and break connectivity! Remove '$_wfc_d' from domains.txt (or add a DoH override)."
+				fi
+				break
+			fi
+			case "$_wfc_d" in
+			*.*) _wfc_d=${_wfc_d#*.} ;;
+			*) _wfc_d="" ;;
+			esac
+		done
+	done
+}
+
+cmd_update() {
+	[ -n "$SUB_URL" ] || die "set SUB_URL in $DIR/env"
+	[ -x "$SERVICE" ] || die "$SERVICE is not executable; run: chmod +x $SERVICE"
+	lock
+	mktemp_dir
+	ensure_dir "$DIR" 700
+	ensure_dir "$DIR/servers" 700
+	mkdir -p "$TMP/servers"
+	if [ ! -s "$DIR/hwid" ]; then
+		cat /proc/sys/kernel/random/uuid >"$TMP/hwid"
+		atomic_write "$TMP/hwid" "$DIR/hwid" 0600
+	fi
+
+	fetch_sub "$TMP/sub.json" || die "download failed (user disabled? HWID device limit reached?)"
+	count=$(jq 'if type == "array" then length elif type == "object" then 1 else 0 end' \
+		"$TMP/sub.json" 2>/dev/null || echo 0)
+	[ "${count:-0}" -gt 0 ] || die "the answer isn't Xray JSON — check Response Rule and UA=$UA"
+
+	i=0 n=0
+	: >"$TMP/raw.tsv"
+	while [ "$i" -lt "$count" ]; do
+		jq --argjson i "$i" --argjson mark "$MARK" '
+			(if type == "array" then .[$i] else . end)
+			| if (type == "object") and $mark > 0 and (.outbounds | type == "array") then
+				.outbounds |= map(
+					if (type != "object") or .protocol == "blackhole" or .protocol == "loopback" then .
+					else
+						.streamSettings.sockopt.mark = $mark
+						| if (.streamSettings.xhttpSettings.downloadSettings | type) == "object" then
+							.streamSettings.xhttpSettings.downloadSettings.streamSettings.sockopt.mark = $mark
+						  else . end
+					end)
+			  else . end' "$TMP/sub.json" >"$TMP/cand.json"
+		i=$((i + 1))
+		name=$(jq -r '
+			((.remarks // "") | tostring
+			 | [explode[] | if . < 32 or . == 127 then 32 else . end] | implode
+			 | gsub("^ +| +$"; "")
+			 | if . == "" then "server" else . end)
+		' "$TMP/cand.json")
+		if ! jq -e --arg in "$NEED_INBOUND" \
+			'any(.inbounds[]?; .tag == $in) and any(.outbounds[]?; .tag == "proxy")' \
+			"$TMP/cand.json" >/dev/null; then
+			log "skipped '$name': no '$NEED_INBOUND' inbound, so not the router template"
+			continue
+		fi
+		if [ "$TEST" = 1 ] &&
+			! XRAY_LOCATION_ASSET=$ASSETS "$XRAY" run -test -c "$TMP/cand.json" >"$TMP/test.log" 2>&1; then
+			log "skipped '$name': xray rejects it: $(grep -v '^ *$' "$TMP/test.log" | tail -n 1 | sed 's/.* > //')"
+			continue
+		fi
+		n=$((n + 1))
+		nn=$(printf %02d "$n")
+		mv "$TMP/cand.json" "$TMP/servers/$nn.json"
+		chmod 600 "$TMP/servers/$nn.json"
+		printf '%s\t%s\n' "$nn" "$name" >>"$TMP/raw.tsv"
+	done
+	[ "$n" -gt 0 ] || die "no usable servers; keeping the current ones"
+
+	# Deduplicate identical remarks deterministically (Name, Name #2, ...)
+	awk -F'\t' '{ c[$2]++; if (c[$2] > 1) $2 = $2 " #" c[$2]; printf "%s\t%s\n", $1, $2 }' \
+		"$TMP/raw.tsv" >"$TMP/servers.tsv"
+
+	active=$(readlink "$CONFIG" 2>/dev/null || true)
+	changed=0
+	for f in "$TMP"/servers/*.json; do
+		dst=$DIR/servers/${f##*/}
+		cmp -s "$f" "$dst" 2>/dev/null && continue
+		[ "$dst" = "$active" ] && changed=1
+		atomic_write "$f" "$dst" 0600
+	done
+	for f in "$DIR"/servers/*.json; do
+		[ -e "$f" ] || continue
+		[ -e "$TMP/servers/${f##*/}" ] || rm -f "$f"
+	done
+	cmp -s "$TMP/servers.tsv" "$DIR/servers.tsv" 2>/dev/null || atomic_write "$TMP/servers.tsv" "$DIR/servers.tsv" 0600
+	log "$n of $count servers saved"
+	warn_fakedns_conflicts
+	activate "$changed"
+}
+
+cmd_list() {
+	[ -s "$DIR/servers.tsv" ] || die "no servers yet, run: xray-sub update"
+	active=$(readlink "$CONFIG" 2>/dev/null || true)
+	while IFS="$(printf '\t')" read -r n name; do
+		mark=' '
+		[ "$DIR/servers/$n.json" = "$active" ] && mark='*'
+		echo "$mark$n  $name"
+	done <"$DIR/servers.tsv"
+	P=$(cat "$DIR/selected" 2>/dev/null || true) awk -F'\t' '
+		$2 == ENVIRON["P"] { found = 1 }
+		END { if (ENVIRON["P"] != "" && !found)
+			print "(chosen \"" ENVIRON["P"] "\" is not in the subscription now, so the first one runs)" }' \
+		"$DIR/servers.tsv"
+}
+
+cmd_use() {
+	q=${1:?usage: xray-sub use <number|name>}
+	[ -s "$DIR/servers.tsv" ] || die "no servers yet, run: xray-sub update"
+	[ -x "$SERVICE" ] || die "$SERVICE is not executable; run: chmod +x $SERVICE"
+	lock
+	mktemp_dir
+	hits=$(Q=$q awk -F'\t' '
+		BEGIN { q = ENVIRON["Q"]; num = (q ~ /^[0-9]+$/); lq = tolower(q) }
+		num && $1 + 0 == q + 0 { print; next }
+		!num && index(tolower($2), lq) { all[++k] = $0; if (tolower($2) == lq) exact = $0 }
+		END { if (exact != "") print exact; else for (j = 1; j <= k; j++) print all[j] }' \
+		"$DIR/servers.tsv")
+	[ -n "$hits" ] || die "no server matches '$q' (see: xray-sub list)"
+	[ "$(printf '%s\n' "$hits" | wc -l)" -eq 1 ] || die "'$q' matches several servers:
+$hits"
+	printf '%s\n' "$hits" | cut -f2- >"$TMP/selected"
+	cmp -s "$TMP/selected" "$DIR/selected" 2>/dev/null || atomic_write "$TMP/selected" "$DIR/selected" 0600
+	activate 0
+}
+
+# ---------- router lists & nftables ----------
+
+validate_domains_conf() {
+	awk '
+		/^[[:space:]]*(#|$)/ { next }
+		/^server=\/[a-z0-9.-]+\/127\.0\.0\.1#[0-9]+$/ { next }
+		/^rebind-domain-ok=\/[a-z0-9.-]+\/$/ { next }
+		{ exit 1 }
+	' "$1"
+}
+
+validate_v4_list() {
+	awk '
+		/^[[:space:]]*(#|$)/ { next }
+		!/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ { exit 1 }
+		{
+			split($0, a, "/")
+			p = a[2] + 0
+			if (p < 8 || p > 32) exit 1
+			split(a[1], o, ".")
+			for (i = 1; i <= 4; i++) {
+				if (o[i] + 0 < 0 || o[i] + 0 > 255) exit 1
+			}
+		}
+	' "$1"
+}
+
+validate_v6_list() {
+	awk '
+		/^[[:space:]]*(#|$)/ { next }
+		!/^[0-9a-fA-F:]+\/[0-9]+$/ { exit 1 }
+		!/:/ { exit 1 }
+		{
+			split($0, a, "/")
+			p = a[2] + 0
+			if (p < 16 || p > 128) exit 1
+		}
+	' "$1"
+}
+
+emit_nft_elements() {
+	file=$1
+	[ -s "$file" ] || return 0
+	awk '
+		/^[[:space:]]*(#|$)/ { next }
+		{
+			if (!started) { printf "\t\telements = { "; started = 1 }
+			else { printf ", " }
+			printf "%s", $1
+		}
+		END { if (started) printf " }\n" }
+	' "$file"
+}
+
+write_nft_ruleset() {
+	_wnr_out=$1 _wnr_ex4=$2 _wnr_ex6=$3 _wnr_t4=$4 _wnr_t6=$5
+	{
+		cat <<EOF
+table inet xray
+flush table inet xray
+table inet xray {
+	set lan_v4 {
+		type ipv4_addr
+		flags interval
+		auto-merge
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }
+	}
+	set lan_v6 {
+		type ipv6_addr
+		flags interval
+		auto-merge
+		elements = { ::1/128, fe80::/10, ff00::/8, fd00::/8 }
+	}
+	set exclude_v4 {
+		type ipv4_addr
+		flags interval
+		auto-merge
+EOF
+		emit_nft_elements "$_wnr_ex4"
+		cat <<EOF
+	}
+	set exclude_v6 {
+		type ipv6_addr
+		flags interval
+		auto-merge
+EOF
+		emit_nft_elements "$_wnr_ex6"
+		cat <<EOF
+	}
+	set tunnel_v4 {
+		type ipv4_addr
+		flags interval
+		auto-merge
+EOF
+		emit_nft_elements "$_wnr_t4"
+		cat <<EOF
+	}
+	set tunnel_v6 {
+		type ipv6_addr
+		flags interval
+		auto-merge
+EOF
+		emit_nft_elements "$_wnr_t6"
+		cat <<EOF
+	}
+	chain prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname != "$LAN_IF" return
+		meta mark $MARK return
+		meta l4proto != { tcp, udp } return
+		th dport { 53, 853 } return
+		ip daddr 100.64.0.0/10 meta l4proto { tcp, udp } counter tproxy ip to :$TPROXY_PORT meta mark set $TPROXY_MARK accept
+		ip6 daddr fc00::/18 meta l4proto { tcp, udp } counter tproxy ip6 to :$TPROXY_PORT meta mark set $TPROXY_MARK accept
+		ip daddr @lan_v4 return
+		ip6 daddr @lan_v6 return
+		ip daddr @exclude_v4 counter return
+		ip6 daddr @exclude_v6 counter return
+		ip daddr @tunnel_v4 meta l4proto { tcp, udp } counter tproxy ip to :$TPROXY_PORT meta mark set $TPROXY_MARK accept
+		ip6 daddr @tunnel_v6 meta l4proto { tcp, udp } counter tproxy ip6 to :$TPROXY_PORT meta mark set $TPROXY_MARK accept
+	}
+}
+EOF
+	} >"$_wnr_out"
+}
+
+lists_apply_unlocked() {
+	mktemp_dir
+	ensure_dir "$DIR/lists" 755
+
+	nft_file=$TMP/xray.nft
+	write_nft_ruleset "$nft_file" \
+		"$DIR/lists/exclude-v4.txt" "$DIR/lists/exclude-v6.txt" \
+		"$DIR/lists/tunnel-v4.txt" "$DIR/lists/tunnel-v6.txt"
+
+	nft -c -f "$nft_file" || die "nftables validation failed for $nft_file"
+	nft -f "$nft_file" || die "nftables apply failed"
+	log "nftables table inet xray applied (LAN_IF=$LAN_IF)"
+}
+
+lists_update_unlocked() {
+	[ -n "$LISTS_BASE_URL" ] || die "set LISTS_BASE_URL in $DIR/env"
+	mktemp_dir
+	ensure_dir "$DIR/lists" 755
+	ensure_dir "${DNSMASQ_CONF%/*}" 755
+
+	fetch_sums "$LISTS_BASE_URL" "$TMP/sha256sums.txt" || die "failed to fetch $LISTS_BASE_URL/sha256sums.txt"
+	sync_pubkey_unlocked "$LISTS_BASE_URL" "$TMP/sha256sums.txt" "$TMP/sha256sums.txt.sig" \
+		|| log "warning: usign.pub sync failed, continuing with current key"
+
+	# only download files whose published SHA-256 differs from the local copy
+	fetched=
+	for f in xray-domains.conf tunnel-v4.txt tunnel-v6.txt exclude-v4.txt exclude-v6.txt; do
+		dst=$DIR/lists/$f
+		[ "$f" = xray-domains.conf ] && dst=$DNSMASQ_CONF
+		file_matches_sum "$dst" "$TMP/sha256sums.txt" "$f" && continue
+		fetch_verified "$LISTS_BASE_URL" "$f" "$TMP/sha256sums.txt" "$TMP/$f" || die "failed to fetch/verify $f"
+		fetched="$fetched $f"
+	done
+
+	# validate everything fetched BEFORE writing anything to flash
+	dns_changed=0 ip_changed=0
+	for f in $fetched; do
+		case "$f" in
+		xray-domains.conf) validate_domains_conf "$TMP/$f"; dns_changed=1 ;;
+		*-v4.txt) validate_v4_list "$TMP/$f"; ip_changed=1 ;;
+		*-v6.txt) validate_v6_list "$TMP/$f"; ip_changed=1 ;;
+		esac || die "$f failed router-side validation"
+	done
+
+	# Stage & validate combined nftables ruleset before persisting IP lists to flash
+	if [ "$ip_changed" = 1 ] || ! nft list table inet xray >/dev/null 2>&1; then
+		[ -f "$TMP/exclude-v4.txt" ] && _src_ex4="$TMP/exclude-v4.txt" || _src_ex4="$DIR/lists/exclude-v4.txt"
+		[ -f "$TMP/exclude-v6.txt" ] && _src_ex6="$TMP/exclude-v6.txt" || _src_ex6="$DIR/lists/exclude-v6.txt"
+		[ -f "$TMP/tunnel-v4.txt" ] && _src_t4="$TMP/tunnel-v4.txt" || _src_t4="$DIR/lists/tunnel-v4.txt"
+		[ -f "$TMP/tunnel-v6.txt" ] && _src_t6="$TMP/tunnel-v6.txt" || _src_t6="$DIR/lists/tunnel-v6.txt"
+		write_nft_ruleset "$TMP/xray.nft" "$_src_ex4" "$_src_ex6" "$_src_t4" "$_src_t6"
+		nft -c -f "$TMP/xray.nft" || die "nftables validation failed for staged lists (keeping current lists)"
+		for f in $fetched; do
+			[ "$f" = xray-domains.conf ] && continue
+			atomic_write "$TMP/$f" "$DIR/lists/$f" 0644
+		done
+		nft -f "$TMP/xray.nft" || die "nftables apply failed"
+		log "nftables table inet xray applied (LAN_IF=$LAN_IF)"
+	fi
+
+	# Persist domains conf with automatic rollback if dnsmasq restart fails
+	if [ "$dns_changed" = 1 ]; then
+		_dns_had_prev=0
+		if [ -f "$DNSMASQ_CONF" ]; then
+			cp "$DNSMASQ_CONF" "$TMP/xray-domains.conf.bak"
+			_dns_had_prev=1
+		fi
+		atomic_write "$TMP/xray-domains.conf" "$DNSMASQ_CONF" 0644
+		log "updated $DNSMASQ_CONF — restarting dnsmasq"
+		if ! /etc/init.d/dnsmasq restart; then
+			if [ "$_dns_had_prev" = 1 ]; then
+				atomic_write "$TMP/xray-domains.conf.bak" "$DNSMASQ_CONF" 0644
+			else
+				rm -f "$DNSMASQ_CONF"
+			fi
+			/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+			die "dnsmasq restart failed (rolled back $DNSMASQ_CONF)"
+		fi
+	fi
+
+	if [ "$ip_changed" = 0 ] && [ "$dns_changed" = 0 ]; then
+		log "lists unchanged (no writes)"
+	fi
+	warn_fakedns_conflicts
+}
+
+lists_show() {
+	doms=0
+	[ -s "$DNSMASQ_CONF" ] && doms=$(awk '/^rebind-domain-ok=\// { c++ } END { print c + 0 }' "$DNSMASQ_CONF")
+	echo "domains ($DNSMASQ_CONF): $doms"
+	for f in tunnel-v4.txt tunnel-v6.txt exclude-v4.txt exclude-v6.txt; do
+		cnt=0
+		[ -s "$DIR/lists/$f" ] && cnt=$(awk '!/^[[:space:]]*(#|$)/ { c++ } END { print c + 0 }' "$DIR/lists/$f")
+		echo "$f: $cnt"
+	done
+	if nft list table inet xray >/dev/null 2>&1; then
+		echo "nftables: table inet xray loaded"
+	else
+		echo "nftables: table inet xray NOT loaded"
+	fi
+}
+
+lists_test() {
+	q=${1:?usage: xray-sub lists test <ip-or-domain>}
+	case "$q" in
+	-*) die "invalid target: $q" ;;
+	esac
+	ip=${q%%/*}
+	if is_ipv4 "$ip"; then
+		case "$ip" in
+		100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*)
+			echo "$q -> PROXY (FakeDNS 100.64.0.0/10)"; return 0 ;;
+		esac
+		nft list table inet xray >/dev/null 2>&1 || die "table inet xray is not loaded (run: xray-sub lists apply)"
+		if nft get element inet xray lan_v4 "{ $ip }" >/dev/null 2>&1; then
+			echo "$q -> DIRECT (private/LAN @lan_v4)"
+		elif nft get element inet xray exclude_v4 "{ $ip }" >/dev/null 2>&1; then
+			echo "$q -> DIRECT (excluded by @exclude_v4)"
+		elif nft get element inet xray tunnel_v4 "{ $ip }" >/dev/null 2>&1; then
+			echo "$q -> PROXY (matched @tunnel_v4)"
+		else
+			echo "$q -> DIRECT (not listed)"
+		fi
+		return 0
+	fi
+	case "$ip" in
+	*:*)
+		case "$ip" in
+		fc[0-3][0-9a-fA-F]:*)
+			echo "$q -> PROXY (FakeDNS fc00::/18)"; return 0 ;;
+		esac
+		nft list table inet xray >/dev/null 2>&1 || die "table inet xray is not loaded (run: xray-sub lists apply)"
+		if nft get element inet xray lan_v6 "{ $ip }" >/dev/null 2>&1; then
+			echo "$q -> DIRECT (private/LAN @lan_v6)"
+		elif nft get element inet xray exclude_v6 "{ $ip }" >/dev/null 2>&1; then
+			echo "$q -> DIRECT (excluded by @exclude_v6)"
+		elif nft get element inet xray tunnel_v6 "{ $ip }" >/dev/null 2>&1; then
+			echo "$q -> PROXY (matched @tunnel_v6)"
+		else
+			echo "$q -> DIRECT (not listed)"
+		fi
+		;;
+	*)
+		rule="DIRECT (not in $DNSMASQ_CONF)"
+		if [ -s "$DNSMASQ_CONF" ]; then
+			d=$(printf '%s' "${q%.}" | tr 'A-Z' 'a-z')
+			while [ -n "$d" ]; do
+				line=$(awk -v p="server=/$d/" 'index($0, p) == 1 { print; exit }' "$DNSMASQ_CONF")
+				if [ -n "$line" ]; then
+					if grep -Fqx "rebind-domain-ok=/$d/" "$DNSMASQ_CONF"; then
+						rule="PROXY (matched server=/$d/ in $DNSMASQ_CONF)"
+					else
+						rule="DIRECT (DoH override $line in $DNSMASQ_CONF)"
+					fi
+					break
+				fi
+				case "$d" in
+				*.*) d=${d#*.} ;;
+				*) d="" ;;
+				esac
+			done
+		fi
+		echo "$q -> $rule"
+		nslookup "$q" 127.0.0.1 2>&1 || true
+		;;
+	esac
+}
+
+cmd_lists() {
+	sub=${1:-}
+	case "$sub" in
+	update) lock; lists_update_unlocked ;;
+	apply) lock; lists_apply_unlocked ;;
+	show) lists_show ;;
+	test) shift; lists_test "${1:-}" ;;
+	*) die "usage: xray-sub lists {update|apply|show|test <ip|domain>}" ;;
+	esac
+}
+
+self_update_unlocked() {
+	base=${SCRIPT_BASE_URL:-$LISTS_BASE_URL}
+	[ -n "$base" ] || die "set SCRIPT_BASE_URL or LISTS_BASE_URL in $DIR/env"
+	mktemp_dir
+	fetch_sums "$base" "$TMP/sha256sums.txt" || die "failed to fetch $base/sha256sums.txt"
+	sync_pubkey_unlocked "$base" "$TMP/sha256sums.txt" "$TMP/sha256sums.txt.sig" || die "usign.pub update failed"
+	if file_matches_sum "$SELF_PATH" "$TMP/sha256sums.txt" xray-sub; then
+		log "xray-sub is already up to date"
+		return 0
+	fi
+	fetch_verified "$base" "xray-sub" "$TMP/sha256sums.txt" "$TMP/xray-sub.new" || die "failed to fetch/verify xray-sub"
+	head -n 1 "$TMP/xray-sub.new" | grep -qx '#!/bin/sh' || die "downloaded xray-sub missing #!/bin/sh"
+	grep -q '^# xray-sub ' "$TMP/xray-sub.new" || die "downloaded xray-sub missing header"
+	sh -n "$TMP/xray-sub.new" || die "downloaded xray-sub failed sh -n syntax check"
+	if cmp -s "$TMP/xray-sub.new" "$SELF_PATH" 2>/dev/null; then
+		log "xray-sub is already up to date"
+		return 0
+	fi
+	if [ -f "$SELF_PATH" ]; then
+		ensure_dir "$DIR" 700
+		cp "$SELF_PATH" "$DIR/xray-sub.prev.new"
+		chmod 755 "$DIR/xray-sub.prev.new"
+		mv "$DIR/xray-sub.prev.new" "$DIR/xray-sub.prev"
+	fi
+	atomic_write "$TMP/xray-sub.new" "$SELF_PATH" 0755
+	log "updated $SELF_PATH (previous saved to $DIR/xray-sub.prev)"
+}
+
+cmd_self_update() {
+	lock
+	self_update_unlocked
+}
+
+cmd_sync() {
+	if [ "$AUTO_UPDATE" = 1 ] && [ -n "${SCRIPT_BASE_URL:-$LISTS_BASE_URL}" ]; then
+		if ! "$0" self-update; then
+			log "warning: self-update failed, continuing with current script"
+		fi
+	fi
+	if [ -n "$LISTS_BASE_URL" ]; then
+		"$0" lists update
+	fi
+	if [ -n "$SUB_URL" ]; then
+		"$0" update
+	fi
+}
+
+case ${1:-} in
+update) cmd_update ;;
+list) cmd_list ;;
+use) shift; cmd_use "$@" ;;
+lists) shift; cmd_lists "$@" ;;
+self-update) cmd_self_update ;;
+sync) cmd_sync ;;
+*) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
